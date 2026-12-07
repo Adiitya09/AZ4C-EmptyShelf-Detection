@@ -231,3 +231,68 @@ def test_white_sign_and_pegboard_filtering():
     peg_crop[::6, :, :] = 70.0
     fg_crop = np.ones((40, 120), dtype=bool)
     assert exp._is_pegboard_or_noise(peg_crop, fg_crop, ph=40, bay_h=120) is True
+
+
+def test_apply_nms_removes_overlapping_duplicates():
+    """Overlapping detections above IoU threshold must be suppressed keeping highest confidence."""
+    dets = [
+        {"label": "product", "box": [100.0, 100.0, 220.0, 240.0], "score": 0.85},
+        {"label": "Cereal", "box": [108.0, 104.0, 224.0, 242.0], "score": 0.62},  # high overlap product
+        {"label": "product", "box": [300.0, 100.0, 420.0, 240.0], "score": 0.78},  # distinct
+        {"label": "gap", "box": [500.0, 100.0, 580.0, 240.0], "score": 0.81},
+        {"label": "gap", "box": [505.0, 102.0, 584.0, 240.0], "score": 0.64},  # overlapping gap
+    ]
+    kept = exp.apply_nms(dets, iou_thresh=0.45)
+    assert len(kept) == 3
+    assert [d["score"] for d in kept] == [0.85, 0.81, 0.78]
+
+
+def test_top_shelf_detection_and_generic_product_label(tmp_path: Path):
+    """Top bay above the first horizontal rail must be detected and labeled as generic 'product'."""
+    w, h = 1600, 1200
+    img = Image.new("RGB", (w, h), (55, 75, 65))
+    draw = ImageDraw.Draw(img)
+    # 3 shelves with first rail at y=360 (top shelf sits in 0..360!)
+    for y in (360, 740, 1120):
+        draw.rectangle([0, y, w, y + 22], fill=(230, 230, 235))
+    # Draw wide bright-orange/mixed bulk-like tubs on top, middle, and bottom shelves
+    for y_base in (360, 740, 1120):
+        for x in (80, 440, 800, 1160):
+            draw.rectangle([x, y_base - 230, x + 280, y_base], fill=(245, 145, 35))
+
+    p = tmp_path / "top_shelf_bulk.jpg"
+    img.save(p, quality=95)
+
+    res = exp.run_experimental_detection(p, label_mode="generic_product")
+    loc = res["localization"]
+    dets = res["detections"]
+    assert loc["status"] == "localized"
+    assert any(b["y1"] < 200 for b in loc["shelf_bays"])
+    assert any(d["box"][1] < 250 for d in dets)
+    assert all(d["label"] in ("product", "gap") for d in dets)
+    assert any(d["label"] == "product" for d in dets)
+
+
+@pytest.mark.parametrize("size", [(800, 600), (1600, 1200), (3200, 2400)])
+def test_multiple_resolutions_scale_consistently(tmp_path: Path, size: tuple[int, int]):
+    img = _build_variable_shelf_image(size, n_shelves=3, with_packs=True)
+    p = tmp_path / f"res_{size[0]}x{size[1]}.jpg"
+    img.save(p, quality=95)
+
+    res = exp.run_experimental_detection(p, label_mode="generic_product")
+    assert res["localization"]["status"] == "localized"
+    assert len(res["localization"]["shelf_bays"]) == 3
+    assert len(res["detections"]) > 0
+    assert any(d["box"][3] > 0.65 * size[1] for d in res["detections"])
+
+
+def test_empty_shelf_across_levels_without_false_products(tmp_path: Path):
+    """Uniform grey empty shelf bays should not generate false products."""
+    img = _build_variable_shelf_image((1200, 900), n_shelves=3, with_packs=False)
+    p = tmp_path / "empty_3level.jpg"
+    img.save(p, quality=95)
+
+    res = exp.run_experimental_detection(p, label_mode="generic_product")
+    assert res["localization"]["status"] in ("localized", "uncertain", "failed")
+    # Uniform empty shelf has no colorful packs
+    assert all(d["label"] == "gap" for d in res["detections"])

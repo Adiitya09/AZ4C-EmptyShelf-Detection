@@ -20,6 +20,7 @@ PRODUCT_COLORS: dict[str, tuple[int, int, int]] = {
     "Soap": (37, 99, 235),
     "Noodles": (219, 39, 119),
     "Tea": (124, 58, 237),
+    "product": (16, 185, 129),
 }
 DEFAULT_PRODUCT_COLOR = (14, 116, 144)
 GAP_COLOR = (220, 38, 38)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -41,6 +42,7 @@ DEFAULT_GT_FILE = Path("data/external_test_gt/annotations.json")
 DEFAULT_GT_OUTPUT = Path("output/external_test_gt")
 ALLOWED_GT_LABELS = [*CLASSES, "product"]
 PRODUCT_VS_GAP_CLASSES = ["product", "gap"]
+VALID_LABEL_MODES = ("generic_product", "auto", "synthetic_classes")
 
 
 def init_annotation_template(
@@ -60,6 +62,7 @@ def init_annotation_template(
             images_block[rel.as_posix()] = {
                 "image_path": img_path.as_posix(),
                 "category": cat,
+                "review_status": "unreviewed",
                 "annotations": [],
             }
 
@@ -70,19 +73,20 @@ def init_annotation_template(
         "instructions": (
             "Populate 'annotations' for each image with dicts of the form "
             "{'label': <class in classes or 'product'>, 'box': [x1, y1, x2, y2]} "
-            "in EXIF-upright pixel coordinates. See docs/ANNOTATION_GUIDE.md."
+            "in EXIF-upright pixel coordinates, and mark review_status='reviewed'. "
+            "See docs/ANNOTATION_GUIDE.md."
         ),
         "images": images_block,
     }
     out_json.parent.mkdir(parents=True, exist_ok=True)
-    out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return out_json
 
 
 def _load_ground_truth(
     gt_path: Path, external_dir: Path
-) -> tuple[dict[str, Path], dict[str, str], dict[str, list[dict]], list[str]]:
-    """Parse manual ground-truth JSON into image paths, categories, box lists, and warnings."""
+) -> tuple[dict[str, Path], dict[str, str], dict[str, list[dict]], dict[str, str], list[str]]:
+    """Parse manual ground-truth JSON into paths, categories, boxes, review statuses, and warnings."""
     if not gt_path.is_file():
         raise FileNotFoundError(f"Ground-truth annotation file not found: {gt_path}")
     raw = json.loads(gt_path.read_text(encoding="utf-8"))
@@ -93,6 +97,7 @@ def _load_ground_truth(
     image_paths: dict[str, Path] = {}
     categories: dict[str, str] = {}
     gt_boxes: dict[str, list[dict]] = {}
+    review_statuses: dict[str, str] = {}
     warnings: list[str] = []
 
     for key, val in entries.items():
@@ -100,6 +105,7 @@ def _load_ground_truth(
             anns = val
             cat = Path(key).parts[0] if len(Path(key).parts) > 1 else "uncategorized"
             img_p = external_dir / key
+            rev_status = "unreviewed"
         elif isinstance(val, dict):
             anns = val.get("annotations", [])
             cat = str(
@@ -109,6 +115,7 @@ def _load_ground_truth(
             img_p = Path(val["image_path"]) if val.get("image_path") else (external_dir / key)
             if not img_p.is_file() and (external_dir / key).is_file():
                 img_p = external_dir / key
+            rev_status = "reviewed" if val.get("review_status") == "reviewed" else "unreviewed"
         else:
             raise ValueError(f"Invalid annotation entry for '{key}'.")
 
@@ -131,8 +138,45 @@ def _load_ground_truth(
         image_paths[key] = img_p
         categories[key] = cat
         gt_boxes[key] = clean_anns
+        review_statuses[key] = rev_status
 
-    return image_paths, categories, gt_boxes, warnings
+    return image_paths, categories, gt_boxes, review_statuses, warnings
+
+
+def _filter_reviewed(
+    gt_path: Path,
+    image_paths: dict[str, Path],
+    categories: dict[str, str],
+    gt_boxes: dict[str, list[dict]],
+    review_statuses: dict[str, str],
+) -> tuple[dict[str, Path], dict[str, str], dict[str, list[dict]], dict]:
+    """Filter entries to review_status=='reviewed' and enforce non-empty reviewed set."""
+    reviewed_keys = [k for k, st in review_statuses.items() if st == "reviewed"]
+    total_images = len(image_paths)
+    reviewed_count = len(reviewed_keys)
+    unreviewed_count = total_images - reviewed_count
+    reviewed_zero_box = sum(1 for k in reviewed_keys if len(gt_boxes[k]) == 0)
+
+    if reviewed_count == 0:
+        raise ValueError(
+            f"No reviewed images found in '{gt_path}' "
+            f"(total_images={total_images}, reviewed_images=0, unreviewed_images={unreviewed_count}). "
+            "Annotate and save at least one image via 'python -m shelf.annotate_gt --serve' "
+            "so its review_status is 'reviewed' before running evaluation."
+        )
+
+    counts = {
+        "total_images": total_images,
+        "reviewed_images": reviewed_count,
+        "unreviewed_images": unreviewed_count,
+        "reviewed_zero_box_images": reviewed_zero_box,
+    }
+    return (
+        {k: image_paths[k] for k in reviewed_keys},
+        {k: categories[k] for k in reviewed_keys},
+        {k: gt_boxes[k] for k in reviewed_keys},
+        counts,
+    )
 
 
 def _to_product_vs_gap(boxes_by_image: dict[str, list[dict]]) -> dict[str, list[dict]]:
@@ -242,24 +286,37 @@ def _evaluate_predictions_dict(
     categories: dict[str, str],
     score_thresh: float,
     iou_thresh: float,
+    label_mode: str = "auto",
 ) -> dict:
     """Compute strict and product-vs-gap metrics for already-computed predictions."""
-    has_generic_product = any(
-        g["label"] == "product" for gts in gt_by_image.values() for g in gts
-    )
-    eval_classes = ALLOWED_GT_LABELS if has_generic_product else CLASSES
+    if label_mode not in VALID_LABEL_MODES:
+        raise ValueError(f"Unsupported label_mode '{label_mode}'. Choose one of {VALID_LABEL_MODES}.")
+
+    if label_mode == "generic_product":
+        eval_gt = _to_product_vs_gap(gt_by_image)
+        eval_preds = _to_product_vs_gap(preds_by_image)
+        eval_classes = PRODUCT_VS_GAP_CLASSES
+    else:
+        eval_gt = gt_by_image
+        eval_preds = preds_by_image
+        has_generic_product = any(
+            g["label"] == "product" for gts in eval_gt.values() for g in gts
+        ) or any(
+            p["label"] == "product" for ps in eval_preds.values() for p in ps
+        )
+        eval_classes = ALLOWED_GT_LABELS if has_generic_product else CLASSES
 
     map50, per_class_ap = compute_map50(
-        preds_by_image, gt_by_image, classes=eval_classes, iou_thresh=iou_thresh
+        eval_preds, eval_gt, classes=eval_classes, iou_thresh=iou_thresh
     )
     present_classes = [
-        cls for cls in eval_classes if any(g["label"] == cls for gts in gt_by_image.values() for g in gts)
+        cls for cls in eval_classes if any(g["label"] == cls for gts in eval_gt.values() for g in gts)
     ]
     present_map50 = (
-        float(np.mean([per_class_ap[c] for c in present_classes])) if present_classes else 0.0
+        round(float(np.mean([per_class_ap[c] for c in present_classes])), 4) if present_classes else None
     )
     prf1 = compute_detection_prf1(
-        preds_by_image, gt_by_image, classes=eval_classes, score_thresh=score_thresh, iou_thresh=iou_thresh
+        eval_preds, eval_gt, classes=eval_classes, score_thresh=score_thresh, iou_thresh=iou_thresh
     )
 
     # Class-agnostic Product vs. Gap metrics (crucial when real SKUs are labelled 'product')
@@ -272,7 +329,7 @@ def _evaluate_predictions_dict(
         cls for cls in PRODUCT_VS_GAP_CLASSES if any(g["label"] == cls for gts in gt_pvg.values() for g in gts)
     ]
     pvg_present_map = (
-        float(np.mean([pvg_aps[c] for c in pvg_present])) if pvg_present else 0.0
+        round(float(np.mean([pvg_aps[c] for c in pvg_present])), 4) if pvg_present else None
     )
     pvg_prf1 = compute_detection_prf1(
         pred_pvg, gt_pvg, classes=PRODUCT_VS_GAP_CLASSES, score_thresh=score_thresh, iou_thresh=iou_thresh
@@ -281,13 +338,13 @@ def _evaluate_predictions_dict(
     by_category: dict[str, dict] = {}
     for cat in sorted(set(categories.values())):
         keys = [k for k, c in categories.items() if c == cat]
-        sub_gt = {k: gt_by_image[k] for k in keys}
-        sub_pred = {k: preds_by_image[k] for k in keys}
+        sub_gt = {k: eval_gt[k] for k in keys}
+        sub_pred = {k: eval_preds[k] for k in keys}
         sub_present = [
             cls for cls in eval_classes if any(g["label"] == cls for gts in sub_gt.values() for g in gts)
         ]
         _, sub_aps = compute_map50(sub_pred, sub_gt, classes=eval_classes, iou_thresh=iou_thresh)
-        sub_map = float(np.mean([sub_aps[c] for c in sub_present])) if sub_present else 0.0
+        sub_map = round(float(np.mean([sub_aps[c] for c in sub_present])), 4) if sub_present else None
         sub_prf1 = compute_detection_prf1(
             sub_pred, sub_gt, classes=eval_classes, score_thresh=score_thresh, iou_thresh=iou_thresh
         )
@@ -301,7 +358,7 @@ def _evaluate_predictions_dict(
             sub_pred_pvg, sub_gt_pvg, classes=PRODUCT_VS_GAP_CLASSES, iou_thresh=iou_thresh
         )
         sub_pvg_map = (
-            float(np.mean([sub_pvg_aps[c] for c in sub_pvg_present])) if sub_pvg_present else 0.0
+            round(float(np.mean([sub_pvg_aps[c] for c in sub_pvg_present])), 4) if sub_pvg_present else None
         )
         sub_pvg_prf1 = compute_detection_prf1(
             sub_pred_pvg, sub_gt_pvg, classes=PRODUCT_VS_GAP_CLASSES, score_thresh=score_thresh, iou_thresh=iou_thresh
@@ -309,26 +366,27 @@ def _evaluate_predictions_dict(
 
         by_category[cat] = {
             "images": len(keys),
+            "reviewed_zero_box_images": sum(1 for k in keys if len(sub_gt[k]) == 0),
             "gt_boxes": sum(len(v) for v in sub_gt.values()),
-            "map50_present_classes": round(sub_map, 4),
+            "map50_present_classes": sub_map,
             "overall": sub_prf1["overall"],
             "products_aggregate": sub_prf1["products_aggregate"],
             "gap": sub_prf1["gap"],
             "product_vs_gap": {
-                "map50_present": round(sub_pvg_map, 4),
+                "map50_present": sub_pvg_map,
                 **sub_pvg_prf1,
             },
         }
 
     return {
         "map50_all_classes": round(map50, 4),
-        "map50_present_classes": round(present_map50, 4),
+        "map50_present_classes": present_map50,
         "present_classes": present_classes,
         "per_class_ap50": {k: round(v, 4) for k, v in per_class_ap.items()},
         **prf1,
         "product_vs_gap": {
             "map50_all": round(pvg_map, 4),
-            "map50_present": round(pvg_present_map, 4),
+            "map50_present": pvg_present_map,
             "per_class_ap50": {k: round(v, 4) for k, v in pvg_aps.items()},
             **pvg_prf1,
         },
@@ -340,30 +398,27 @@ def evaluate_against_ground_truth(
     gt_path: Path,
     external_dir: Path = Path("data/external_test"),
     detector_name: str = "experimental",
+    label_mode: str = "generic_product",
     score_thresh: float = 0.5,
     iou_thresh: float = 0.5,
     detect_fn_override: Callable[[str | Path], list[dict]] | None = None,
 ) -> dict:
-    """Evaluate a detector on manually annotated external images."""
-    image_paths, categories, gt_by_image, warnings = _load_ground_truth(gt_path, external_dir)
-    total_gt_boxes = sum(len(v) for v in gt_by_image.values())
-    if total_gt_boxes == 0:
-        return {
-            "evaluation_mode": "manual_ground_truth",
-            "status": "unlabelled_no_ground_truth",
-            "message": (
-                f"Ground-truth file '{gt_path}' contains 0 annotated boxes. "
-                "Precision, Recall, F1, and mAP@0.5 cannot be computed until manual labels are added."
-            ),
-            "total_images": len(gt_by_image),
-            "total_gt_boxes": 0,
-            "warnings": warnings,
-        }
+    """Evaluate a detector on reviewed manually annotated external images."""
+    if label_mode not in VALID_LABEL_MODES:
+        raise ValueError(f"Unsupported label_mode '{label_mode}'. Choose one of {VALID_LABEL_MODES}.")
+    image_paths, categories, gt_by_image, review_statuses, warnings = _load_ground_truth(
+        gt_path, external_dir
+    )
+    rev_paths, rev_cats, rev_gt, counts = _filter_reviewed(
+        gt_path, image_paths, categories, gt_by_image, review_statuses
+    )
+    total_gt_boxes = sum(len(v) for v in rev_gt.values())
 
     if detect_fn_override is not None:
         detect_fn = detect_fn_override
     elif detector_name == "experimental":
-        detect_fn = detect_experimental
+        def detect_fn(p: str | Path) -> list[dict]:
+            return detect_experimental(p, label_mode=label_mode)
     elif detector_name == "baseline":
         detect_fn = detect
     else:
@@ -371,7 +426,7 @@ def evaluate_against_ground_truth(
 
     preds_by_image: dict[str, list[dict]] = {}
     t0 = time.perf_counter()
-    for key, img_p in image_paths.items():
+    for key, img_p in rev_paths.items():
         raw_preds = detect_fn(img_p)
         if detector_name == "baseline" and detect_fn_override is None:
             preds_by_image[key] = _align_raw_preds_to_upright(raw_preds, img_p)
@@ -379,20 +434,27 @@ def evaluate_against_ground_truth(
             preds_by_image[key] = raw_preds
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
+    eval_label_mode = label_mode if detector_name == "experimental" else "auto"
     metrics = _evaluate_predictions_dict(
-        preds_by_image, gt_by_image, categories, score_thresh=score_thresh, iou_thresh=iou_thresh
+        preds_by_image,
+        rev_gt,
+        rev_cats,
+        score_thresh=score_thresh,
+        iou_thresh=iou_thresh,
+        label_mode=eval_label_mode,
     )
 
     return {
         "evaluation_mode": "manual_ground_truth",
         "status": "evaluated",
         "detector": detector_name,
+        "label_mode": label_mode if detector_name == "experimental" else "synthetic_classes",
         "gt_file": str(gt_path),
         "score_thresh": score_thresh,
         "iou_thresh": iou_thresh,
-        "total_images": len(gt_by_image),
+        **counts,
         "total_gt_boxes": total_gt_boxes,
-        "avg_ms_per_image": round(elapsed_ms / max(1, len(gt_by_image)), 2),
+        "avg_ms_per_image": round(elapsed_ms / max(1, len(rev_gt)), 2),
         "warnings": warnings,
         **metrics,
     }
@@ -442,7 +504,9 @@ def visualize_ground_truth(
     output_dir: Path = DEFAULT_GT_OUTPUT,
 ) -> dict:
     """Render EXIF-upright GT preview overlays and validate bounding-box coordinates."""
-    image_paths, categories, gt_by_image, warnings = _load_ground_truth(gt_path, external_dir)
+    image_paths, categories, gt_by_image, review_statuses, warnings = _load_ground_truth(
+        gt_path, external_dir
+    )
     preview_root = output_dir / "gt_preview"
     preview_root.mkdir(parents=True, exist_ok=True)
 
@@ -458,17 +522,25 @@ def visualize_ground_truth(
                     f"{key}[{idx}]: box {[x1, y1, x2, y2]} exceeds upright bounds {(uw, uh)}"
                 )
         out_img = preview_root / Path(key).parent / f"{Path(key).stem}_gt.png"
-        _draw_gt_overlay(img_p, anns, out_img)
+        _draw_gt_overlay(img_p, anns, out_img, title_prefix=f"GT ({review_statuses[key]})")
         rendered.append({
             "key": key,
             "category": categories[key],
+            "review_status": review_statuses[key],
             "gt_count": len(anns),
             "preview_path": str(out_img),
         })
 
+    reviewed_count = sum(1 for r in rendered if r["review_status"] == "reviewed")
+    reviewed_zero = sum(
+        1 for r in rendered if r["review_status"] == "reviewed" and r["gt_count"] == 0
+    )
     summary = {
         "gt_file": str(gt_path),
         "total_images": len(rendered),
+        "reviewed_images": reviewed_count,
+        "unreviewed_images": len(rendered) - reviewed_count,
+        "reviewed_zero_box_images": reviewed_zero,
         "labelled_images": sum(1 for r in rendered if r["gt_count"] > 0),
         "total_gt_boxes": sum(r["gt_count"] for r in rendered),
         "warnings": warnings,
@@ -557,87 +629,79 @@ def compare_baseline_vs_experimental_gt(
     gt_path: Path,
     external_dir: Path = Path("data/external_test"),
     output_dir: Path = DEFAULT_GT_OUTPUT,
+    label_mode: str = "generic_product",
     score_thresh: float = 0.5,
     iou_thresh: float = 0.5,
     save_visuals: bool = True,
 ) -> dict:
-    """Evaluate and compare Baseline vs. Experimental predictions against identical manual GT."""
-    image_paths, categories, gt_by_image, warnings = _load_ground_truth(gt_path, external_dir)
-    total_gt_boxes = sum(len(v) for v in gt_by_image.values())
+    """Evaluate and compare Baseline vs. Experimental predictions against reviewed manual GT."""
+    if label_mode not in VALID_LABEL_MODES:
+        raise ValueError(f"Unsupported label_mode '{label_mode}'. Choose one of {VALID_LABEL_MODES}.")
+    image_paths, categories, gt_by_image, review_statuses, warnings = _load_ground_truth(
+        gt_path, external_dir
+    )
+    rev_paths, rev_cats, rev_gt, counts = _filter_reviewed(
+        gt_path, image_paths, categories, gt_by_image, review_statuses
+    )
+    total_gt_boxes = sum(len(v) for v in rev_gt.values())
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    if total_gt_boxes == 0:
-        res = {
-            "evaluation_mode": "manual_ground_truth_comparison",
-            "status": "unlabelled_no_ground_truth",
-            "message": (
-                f"Ground-truth file '{gt_path}' contains 0 annotated boxes. "
-                "Comparison metrics and TP/FP/FN overlays cannot be generated until manual labels are added."
-            ),
-            "total_images": len(gt_by_image),
-            "total_gt_boxes": 0,
-            "warnings": warnings,
-        }
-        (output_dir / "gt_comparison.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
-        (output_dir / "gt_comparison_report.md").write_text(_render_gt_markdown(res), encoding="utf-8")
-        return res
 
     base_preds: dict[str, list[dict]] = {}
     exp_preds: dict[str, list[dict]] = {}
     exp_results: dict[str, dict] = {}
 
     t0 = time.perf_counter()
-    for key, img_p in image_paths.items():
+    for key, img_p in rev_paths.items():
         base_preds[key] = _align_raw_preds_to_upright(detect(img_p), img_p)
     base_ms = (time.perf_counter() - t0) * 1000.0
 
     t1 = time.perf_counter()
-    for key, img_p in image_paths.items():
-        er = run_experimental_detection(img_p)
+    for key, img_p in rev_paths.items():
+        er = run_experimental_detection(img_p, label_mode=label_mode)
         exp_results[key] = er
         exp_preds[key] = er["detections"]
     exp_ms = (time.perf_counter() - t1) * 1000.0
 
     base_eval = _evaluate_predictions_dict(
-        base_preds, gt_by_image, categories, score_thresh=score_thresh, iou_thresh=iou_thresh
+        base_preds, rev_gt, rev_cats, score_thresh=score_thresh, iou_thresh=iou_thresh, label_mode="auto"
     )
     exp_eval = _evaluate_predictions_dict(
-        exp_preds, gt_by_image, categories, score_thresh=score_thresh, iou_thresh=iou_thresh
+        exp_preds, rev_gt, rev_cats, score_thresh=score_thresh, iou_thresh=iou_thresh, label_mode=label_mode
     )
 
     visual_paths: list[dict] = []
     if save_visuals:
         tmp_panels = output_dir / "_tmp_panels"
         viz_root = output_dir / "visualizations"
-        for key, img_p in image_paths.items():
-            if not gt_by_image[key]:
-                continue
+        for key, img_p in rev_paths.items():
             gt_p = tmp_panels / "gt" / f"{Path(key).stem}.png"
             b_p = tmp_panels / "base" / f"{Path(key).stem}.png"
             e_p = tmp_panels / "exp" / f"{Path(key).stem}.png"
-            _draw_gt_overlay(img_p, gt_by_image[key], gt_p)
+            _draw_gt_overlay(img_p, rev_gt[key], gt_p, title_prefix="GT (reviewed)")
             _draw_upright_annotated_panel(img_p, base_preds[key], b_p, "Baseline")
             draw_experimental_overlay(img_p, exp_results[key], e_p)
             trip_p = viz_root / Path(key).parent / f"{Path(key).stem}_gt_compare.png"
             _make_gt_triplet(gt_p, b_p, e_p, trip_p)
             visual_paths.append({
                 "key": key,
-                "category": categories[key],
+                "category": rev_cats[key],
+                "gt_boxes": len(rev_gt[key]),
                 "visual_rel_path": trip_p.relative_to(output_dir).as_posix(),
             })
         if tmp_panels.exists():
             import shutil
             shutil.rmtree(tmp_panels, ignore_errors=True)
 
-    n_imgs = max(1, len(gt_by_image))
+    n_imgs = max(1, len(rev_gt))
     comparison = {
         "evaluation_mode": "manual_ground_truth_comparison",
         "status": "evaluated",
         "gt_file": str(gt_path),
+        "experimental_label_mode": label_mode,
         "score_thresh": score_thresh,
         "iou_thresh": iou_thresh,
-        "total_images": len(gt_by_image),
-        "labelled_images": sum(1 for v in gt_by_image.values() if v),
+        **counts,
+        "labelled_images": sum(1 for v in rev_gt.values() if v),
         "total_gt_boxes": total_gt_boxes,
         "warnings": warnings,
         "baseline": {
@@ -700,6 +764,10 @@ def compare_baseline_vs_experimental_gt(
     return comparison
 
 
+def _fmt_opt(val: float | None) -> str:
+    return f"{val:.4f}" if val is not None else "N/A"
+
+
 def _render_gt_markdown(res: dict) -> str:
     if res.get("status") != "evaluated":
         return f"# External Ground-Truth Evaluation\n\n**Status:** `{res.get('status')}`\n\n{res.get('message', '')}\n"
@@ -708,9 +776,11 @@ def _render_gt_markdown(res: dict) -> str:
     lines = [
         "# External Manual Ground-Truth Evaluation Report",
         "",
-        f"- **Detector:** `{res['detector']}`",
+        f"- **Detector:** `{res['detector']}` (label mode: `{res.get('label_mode', 'generic_product')}`)",
         f"- **Ground-Truth File:** `{res['gt_file']}`",
-        f"- **Images / GT Boxes:** `{res['total_images']}` / `{res['total_gt_boxes']}`",
+        f"- **Total / Reviewed / Unreviewed / Reviewed (0-box):** "
+        f"`{res['total_images']}` / `{res['reviewed_images']}` / `{res['unreviewed_images']}` / `{res['reviewed_zero_box_images']}`",
+        f"- **Total GT Boxes:** `{res['total_gt_boxes']}`",
         f"- **Thresholds:** `score >= {res['score_thresh']}`, `IoU >= {res['iou_thresh']}`",
         f"- **Avg Inference Latency:** `{res['avg_ms_per_image']} ms/image`",
         "",
@@ -718,26 +788,26 @@ def _render_gt_markdown(res: dict) -> str:
         f"- **Precision:** `{ov['precision']:.4f}` (`TP={ov['tp']}, FP={ov['fp']}`)",
         f"- **Recall:** `{ov['recall']:.4f}` (`FN={ov['fn']}`)",
         f"- **F1-Score:** `{ov['f1']:.4f}`",
-        f"- **mAP@0.5 (present GT classes):** `{res['map50_present_classes']:.4f}`",
+        f"- **mAP@0.5 (present GT classes):** `{_fmt_opt(res['map50_present_classes'])}`",
         f"- **mAP@0.5 (all classes):** `{res['map50_all_classes']:.4f}`",
         "",
         "## Class-Agnostic Product vs. Gap Metrics",
         f"- **Overall Precision / Recall / F1:** `{pvg['overall']['precision']:.4f}` / `{pvg['overall']['recall']:.4f}` / `{pvg['overall']['f1']:.4f}`",
-        f"- **mAP@0.5 (Product vs. Gap):** `{pvg['map50_present']:.4f}`",
+        f"- **mAP@0.5 (Product vs. Gap):** `{_fmt_opt(pvg['map50_present'])}`",
         "",
         "## Category-Wise Results",
         "",
-        "| Category | Images | GT Boxes | Precision | Recall | F1 | mAP@0.5 (present) | PvG F1 | PvG mAP@0.5 |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Category | Reviewed | 0-Box | GT Boxes | Precision | Recall | F1 | mAP@0.5 (present) | PvG F1 | PvG mAP@0.5 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for cat, cstat in res["by_category"].items():
         cov = cstat["overall"]
         cpvg = cstat["product_vs_gap"]
         lines.append(
-            f"| {cat} | {cstat['images']} | {cstat['gt_boxes']} | "
+            f"| {cat} | {cstat['images']} | {cstat['reviewed_zero_box_images']} | {cstat['gt_boxes']} | "
             f"{cov['precision']:.4f} | {cov['recall']:.4f} | {cov['f1']:.4f} | "
-            f"{cstat['map50_present_classes']:.4f} | "
-            f"{cpvg['overall']['f1']:.4f} | {cpvg['map50_present']:.4f} |"
+            f"{_fmt_opt(cstat['map50_present_classes'])} | "
+            f"{cpvg['overall']['f1']:.4f} | {_fmt_opt(cpvg['map50_present'])} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -749,7 +819,10 @@ def _render_comparison_markdown(cmp_res: dict) -> str:
         "# Baseline vs. Experimental Ground-Truth Evaluation Report",
         "",
         f"- **Ground-Truth File:** `{cmp_res['gt_file']}`",
-        f"- **Images / Labelled / GT Boxes:** `{cmp_res['total_images']}` / `{cmp_res['labelled_images']}` / `{cmp_res['total_gt_boxes']}`",
+        f"- **Experimental Label Mode:** `{cmp_res['experimental_label_mode']}`",
+        f"- **Total / Reviewed / Unreviewed / Reviewed (0-box):** "
+        f"`{cmp_res['total_images']}` / `{cmp_res['reviewed_images']}` / `{cmp_res['unreviewed_images']}` / `{cmp_res['reviewed_zero_box_images']}`",
+        f"- **GT Boxes Evaluated:** `{cmp_res['total_gt_boxes']}`",
         f"- **Thresholds:** `score >= {cmp_res['score_thresh']}`, `IoU >= {cmp_res['iou_thresh']}`",
         "",
         "## Overall Comparison (Strict Class Match)",
@@ -762,7 +835,7 @@ def _render_comparison_markdown(cmp_res: dict) -> str:
         lines.append(
             f"| {name} | {ov['tp']} | {ov['fp']} | {ov['fn']} | "
             f"{ov['precision']:.4f} | {ov['recall']:.4f} | {ov['f1']:.4f} | "
-            f"{d['map50_present_classes']:.4f} | {d['avg_ms_per_image']} |"
+            f"{_fmt_opt(d['map50_present_classes'])} | {d['avg_ms_per_image']} |"
         )
 
     lines.extend([
@@ -778,29 +851,29 @@ def _render_comparison_markdown(cmp_res: dict) -> str:
         lines.append(
             f"| {name} | {pvg['tp']} | {pvg['fp']} | {pvg['fn']} | "
             f"{pvg['precision']:.4f} | {pvg['recall']:.4f} | {pvg['f1']:.4f} | "
-            f"{gf1:.4f} | {d['product_vs_gap']['map50_present']:.4f} |"
+            f"{gf1:.4f} | {_fmt_opt(d['product_vs_gap']['map50_present'])} |"
         )
 
     lines.extend([
         "",
         "## Category-Wise Comparison",
         "",
-        "| Category | GT Boxes | Base F1 | Base mAP@0.5 | Base PvG F1 | Exp F1 | Exp mAP@0.5 | Exp PvG F1 |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Category | Reviewed | 0-Box | GT Boxes | Base F1 | Base mAP@0.5 | Base PvG F1 | Exp F1 | Exp mAP@0.5 | Exp PvG F1 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
     for cat in sorted(b["by_category"].keys()):
         bc = b["by_category"][cat]
         ec = e["by_category"][cat]
         lines.append(
-            f"| {cat} | {bc['gt_boxes']} | "
-            f"{bc['overall']['f1']:.4f} | {bc['map50_present_classes']:.4f} | {bc['product_vs_gap']['overall']['f1']:.4f} | "
-            f"{ec['overall']['f1']:.4f} | {ec['map50_present_classes']:.4f} | {ec['product_vs_gap']['overall']['f1']:.4f} |"
+            f"| {cat} | {bc['images']} | {bc['reviewed_zero_box_images']} | {bc['gt_boxes']} | "
+            f"{bc['overall']['f1']:.4f} | {_fmt_opt(bc['map50_present_classes'])} | {bc['product_vs_gap']['overall']['f1']:.4f} | "
+            f"{ec['overall']['f1']:.4f} | {_fmt_opt(ec['map50_present_classes'])} | {ec['product_vs_gap']['overall']['f1']:.4f} |"
         )
 
     if cmp_res.get("visualizations"):
         lines.extend(["", "## Visual Comparisons (GT | Baseline | Experimental)", ""])
         for v in cmp_res["visualizations"]:
-            lines.append(f"- `{v['key']}` ({v['category']}): ![{v['key']}]({v['visual_rel_path']})")
+            lines.append(f"- `{v['key']}` ({v['category']}, GT boxes={v['gt_boxes']}): ![{v['key']}]({v['visual_rel_path']})")
 
     return "\n".join(lines) + "\n"
 
@@ -825,10 +898,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--compare",
         action="store_true",
-        help="Compare baseline vs experimental predictions against identical ground truth.",
+        help="Compare baseline vs experimental predictions against identical reviewed ground truth.",
     )
     parser.add_argument("--per-category", type=int, default=5)
     parser.add_argument("--detector", choices=["experimental", "baseline"], default="experimental")
+    parser.add_argument(
+        "--label-mode",
+        choices=["generic_product", "auto", "synthetic_classes"],
+        default="generic_product",
+        help="Experimental detector label mode (default: generic_product).",
+    )
     parser.add_argument("--score-thresh", type=float, default=0.5)
     parser.add_argument("--iou-thresh", type=float, default=0.5)
     args = parser.parse_args(argv)
@@ -842,54 +921,64 @@ def main(argv: list[str] | None = None) -> None:
         vis = visualize_ground_truth(args.gt, external_dir=args.external_dir, output_dir=args.output)
         print(
             f"GT visualization rendered {vis['total_images']} images "
-            f"({vis['labelled_images']} labelled, {vis['total_gt_boxes']} boxes) to {args.output / 'gt_preview'}"
+            f"({vis['reviewed_images']} reviewed [{vis['reviewed_zero_box_images']} zero-box], "
+            f"{vis['unreviewed_images']} unreviewed, {vis['total_gt_boxes']} boxes) to {args.output / 'gt_preview'}"
         )
         if vis["warnings"]:
             print(f"Warnings: {len(vis['warnings'])}")
         return
 
-    if args.compare:
-        cmp_res = compare_baseline_vs_experimental_gt(
-            args.gt,
-            external_dir=args.external_dir,
-            output_dir=args.output,
-            score_thresh=args.score_thresh,
-            iou_thresh=args.iou_thresh,
-        )
-        if cmp_res["status"] != "evaluated":
-            print(cmp_res["message"])
-        else:
+    try:
+        if args.compare:
+            cmp_res = compare_baseline_vs_experimental_gt(
+                args.gt,
+                external_dir=args.external_dir,
+                output_dir=args.output,
+                label_mode=args.label_mode,
+                score_thresh=args.score_thresh,
+                iou_thresh=args.iou_thresh,
+            )
             b_ov = cmp_res["baseline"]["overall"]
             e_ov = cmp_res["experimental"]["overall"]
             print(
-                f"Baseline GT:     P={b_ov['precision']:.4f} R={b_ov['recall']:.4f} "
-                f"F1={b_ov['f1']:.4f} mAP@0.5={cmp_res['baseline']['map50_present_classes']:.4f}"
+                f"Counts: total={cmp_res['total_images']}, reviewed={cmp_res['reviewed_images']} "
+                f"(0-box={cmp_res['reviewed_zero_box_images']}), unreviewed={cmp_res['unreviewed_images']}"
             )
             print(
-                f"Experimental GT: P={e_ov['precision']:.4f} R={e_ov['recall']:.4f} "
-                f"F1={e_ov['f1']:.4f} mAP@0.5={cmp_res['experimental']['map50_present_classes']:.4f}"
+                f"Baseline GT:     P={b_ov['precision']:.4f} R={b_ov['recall']:.4f} "
+                f"F1={b_ov['f1']:.4f} mAP@0.5={_fmt_opt(cmp_res['baseline']['map50_present_classes'])}"
             )
-        return
+            print(
+                f"Experimental GT ({args.label_mode}): P={e_ov['precision']:.4f} R={e_ov['recall']:.4f} "
+                f"F1={e_ov['f1']:.4f} mAP@0.5={_fmt_opt(cmp_res['experimental']['map50_present_classes'])}"
+            )
+            return
 
-    res = evaluate_against_ground_truth(
-        args.gt,
-        external_dir=args.external_dir,
-        detector_name=args.detector,
-        score_thresh=args.score_thresh,
-        iou_thresh=args.iou_thresh,
-    )
+        res = evaluate_against_ground_truth(
+            args.gt,
+            external_dir=args.external_dir,
+            detector_name=args.detector,
+            label_mode=args.label_mode,
+            score_thresh=args.score_thresh,
+            iou_thresh=args.iou_thresh,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "gt_evaluation_results.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
     (args.output / "gt_evaluation_report.md").write_text(_render_gt_markdown(res), encoding="utf-8")
 
-    if res["status"] != "evaluated":
-        print(res["message"])
-    else:
-        ov = res["overall"]
-        print(
-            f"GT Evaluation ({res['detector']}): P={ov['precision']:.4f} R={ov['recall']:.4f} "
-            f"F1={ov['f1']:.4f} mAP@0.5={res['map50_present_classes']:.4f}"
-        )
+    ov = res["overall"]
+    print(
+        f"Counts: total={res['total_images']}, reviewed={res['reviewed_images']} "
+        f"(0-box={res['reviewed_zero_box_images']}), unreviewed={res['unreviewed_images']}"
+    )
+    print(
+        f"GT Evaluation ({res['detector']}, {res['label_mode']}): P={ov['precision']:.4f} "
+        f"R={ov['recall']:.4f} F1={ov['f1']:.4f} mAP@0.5={_fmt_opt(res['map50_present_classes'])}"
+    )
 
 
 if __name__ == "__main__":

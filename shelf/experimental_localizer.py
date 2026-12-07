@@ -16,8 +16,38 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 
 from .classical import PACK_SPECS
+from .eval import compute_iou_matrix
 
 EXIF_ORIENTATION_TAG = 274
+GENERIC_PRODUCT_LABEL = "product"
+
+
+def apply_nms(detections: list[dict], iou_thresh: float = 0.45) -> list[dict]:
+    """Apply greedy confidence-ordered Non-Maximum Suppression across detections."""
+    if len(detections) <= 1:
+        return list(detections)
+
+    ordered = sorted(detections, key=lambda d: -float(d.get("score", 0.0)))
+    boxes = np.array([d["box"] for d in ordered], dtype=np.float32)
+    ious = compute_iou_matrix(boxes, boxes)
+
+    kept: list[dict] = []
+    suppressed = np.zeros(len(ordered), dtype=bool)
+    for i, det in enumerate(ordered):
+        if suppressed[i]:
+            continue
+        kept.append(det)
+        # Suppress overlapping detections of the same broad category (product vs gap)
+        # or very high overlap (>= 0.70) across any labels.
+        is_gap_i = det["label"] == "gap"
+        for j in range(i + 1, len(ordered)):
+            if suppressed[j]:
+                continue
+            is_gap_j = ordered[j]["label"] == "gap"
+            thresh = iou_thresh if is_gap_i == is_gap_j else max(0.70, iou_thresh)
+            if ious[i, j] >= thresh:
+                suppressed[j] = True
+    return kept
 
 
 def _box_filter_1d(arr: np.ndarray, radius: int, axis: int = 0) -> np.ndarray:
@@ -339,10 +369,10 @@ def localize_shelves(
     gy[1:-1, :] = np.abs(lum[2:, :] - lum[:-2, :]) * 0.5
     gx[:, 1:-1] = np.abs(lum[:, 2:] - lum[:, :-2]) * 0.5
 
-    edge_h = np.maximum(0.0, gy - 0.65 * gx)
-    horiz_rad = max(4, ww // 80)
+    edge_h = np.maximum(0.0, gy - 0.85 * gx)
+    horiz_rad = max(6, ww // 60)
     edge_h_smooth = _box_filter_1d(edge_h, radius=horiz_rad, axis=1)
-    rail_pixel = ((gy > 5.0) & (gx < 0.75 * gy)).astype(np.float32)
+    rail_pixel = ((gy > 5.0) & (gx < 0.65 * gy)).astype(np.float32)
 
     rails, dom_angle, med_r, mad_r, max_r = _estimate_local_rails(edge_h_smooth, rail_pixel, wh, ww)
 
@@ -370,11 +400,12 @@ def localize_shelves(
     if bay_pairs:
         med_bh = float(np.median([rb["y_mid"] - ra["y_mid"] for ra, rb in bay_pairs]))
         first_r = rails[0]
-        if 0.55 * med_bh <= first_r["y_mid"] <= 1.35 * med_bh:
-            top_rail = {"y_mid": max(0.0, first_r["y_mid"] - med_bh), "angle_deg": first_r["angle_deg"], "strength": first_r["strength"]}
+        if max(min_bay_h, 0.45 * med_bh) <= first_r["y_mid"] <= 1.85 * med_bh:
+            top_y = max(0.0, first_r["y_mid"] - min(med_bh * 1.35, first_r["y_mid"]))
+            top_rail = {"y_mid": top_y, "angle_deg": first_r["angle_deg"], "strength": first_r["strength"]}
             bay_pairs.insert(0, (top_rail, first_r))
         last_r = rails[-1]
-        if 0.55 * med_bh <= (wh - last_r["y_mid"]) <= 1.35 * med_bh:
+        if max(min_bay_h, 0.45 * med_bh) <= (wh - last_r["y_mid"]) <= 1.65 * med_bh:
             bot_rail = {"y_mid": min(float(wh - 1), last_r["y_mid"] + med_bh), "angle_deg": last_r["angle_deg"], "strength": last_r["strength"]}
             bay_pairs.append((last_r, bot_rail))
     elif len(rails) == 1:
@@ -515,8 +546,14 @@ def _is_white_paper_sign(span_rgb: np.ndarray) -> bool:
     return False
 
 
-def _classify_bay_pack(crop_rgb: np.ndarray, pw: int, ph: int, bay_h: int) -> tuple[str, float]:
-    """Scale-adaptive pack classification using aspect ratio relative to bay height + color."""
+def _classify_bay_pack(
+    crop_rgb: np.ndarray,
+    pw: int,
+    ph: int,
+    bay_h: int,
+    label_mode: str = "auto",
+) -> tuple[str, float]:
+    """Scale-adaptive pack classification with honest generic 'product' fallback."""
     ch, cw, _ = crop_rgb.shape
     y0, y1 = min(2, ch // 4), max(ch - 2, ch // 2 + 1)
     x0, x1 = min(2, cw // 4), max(cw - 2, cw // 2 + 1)
@@ -528,6 +565,12 @@ def _classify_bay_pack(crop_rgb: np.ndarray, pw: int, ph: int, bay_h: int) -> tu
 
     aspect = pw / max(float(ph), 1.0)
     rel_h = ph / max(float(bay_h), 1.0)
+
+    if label_mode == "generic_product":
+        # Confidence reflects foreground structure & reasonable aspect rather than synthetic brand fit.
+        geom_score = max(0.0, 1.0 - abs(rel_h - 0.65) * 0.7)
+        score = float(np.clip(0.55 + 0.28 * geom_score, 0.50, 0.86))
+        return GENERIC_PRODUCT_LABEL, score
 
     costs: list[tuple[float, str]] = []
     for cls, spec in PACK_SPECS.items():
@@ -541,6 +584,13 @@ def _classify_bay_pack(crop_rgb: np.ndarray, pw: int, ph: int, bay_h: int) -> tu
     costs.sort(key=lambda t: t[0])
     best_cost, best_cls = costs[0]
     margin = (costs[1][0] - costs[0][0]) if len(costs) > 1 else 1.5
+
+    # In 'auto' mode, do not force unknown real-world containers into the 6 synthetic AZ4C classes.
+    if label_mode == "auto" and best_cost >= 1.25:
+        geom_score = max(0.0, 1.0 - abs(rel_h - 0.65) * 0.7)
+        score = float(np.clip(0.52 + 0.26 * geom_score, 0.50, 0.84))
+        return GENERIC_PRODUCT_LABEL, score
+
     score = float(np.clip(0.45 + 0.35 * (1.0 - math.exp(-0.6 * margin)) - 0.05 * best_cost, 0.30, 0.92))
     return best_cls, score
 
@@ -554,6 +604,7 @@ def _detect_within_rectified_bay(
     scale_y: float,
     upright_w: int,
     upright_h: int,
+    label_mode: str = "auto",
 ) -> list[dict]:
     """Segment packs & gaps in a rectified shelf bay and map back to angled upright coords."""
     bay_h, bay_w, _ = bay_rgb.shape
@@ -569,7 +620,7 @@ def _detect_within_rectified_bay(
     col_thresh = np.clip(24.0 * (back_lum / med_lum), 16.0, 42.0)
 
     y_top = max(2, int(round(0.06 * bay_h)))
-    y_bot = max(y_top + 6, bay_h - max(3, int(round(0.08 * bay_h))))
+    y_bot = max(y_top + 6, bay_h - max(5, int(round(0.14 * bay_h))))
     strip = bay_rgb[y_top:y_bot, :, :]
     diff = np.linalg.norm(strip - back_col[None, :, :], axis=2)
 
@@ -578,8 +629,8 @@ def _detect_within_rectified_bay(
     active_col = np.sum(fg_mask, axis=0) >= min_fg_rows
 
     min_pack_w = max(8, int(round(0.16 * bay_h)))
-    # Tighter max_single_w + seam edge splitting reduces merged adjacent bottles/boxes
-    max_single_w = max(min_pack_w + 6, int(round(0.68 * bay_h)))
+    # Avoid over-splitting wide real containers (tubs/boxes) while still splitting clear seam valleys
+    max_single_w = max(min_pack_w + 8, int(round(0.95 * bay_h)))
 
     spans: list[tuple[int, int]] = []
     in_span = False
@@ -608,8 +659,8 @@ def _detect_within_rectified_bay(
         if sw <= max_single_w:
             refined_spans.append((x1, x2))
         else:
-            # Prefer columns with lower foreground difference or crisp vertical seam between packs
-            seam_score = col_fg_energy[x1:x2] - 0.8 * col_seam_edge[x1:x2]
+            # Require a true foreground-energy valley (prevents chopping single wide textured containers)
+            seam_score = col_fg_energy[x1:x2] - 0.55 * col_seam_edge[x1:x2]
             med_e = float(np.median(col_fg_energy[x1:x2]))
             splits = [0]
             pos = min_pack_w
@@ -618,7 +669,7 @@ def _detect_within_rectified_bay(
                 we = min(sw - min_pack_w, pos + max(6, min_pack_w // 2))
                 if ws < we:
                     cut = ws + int(np.argmin(seam_score[ws:we]))
-                    if col_fg_energy[x1 + cut] < 0.78 * med_e or col_seam_edge[x1 + cut] > 1.35 * float(np.median(col_seam_edge[x1:x2])):
+                    if col_fg_energy[x1 + cut] < 0.62 * med_e:
                         splits.append(cut)
                         pos = cut + min_pack_w
                         continue
@@ -670,10 +721,14 @@ def _detect_within_rectified_bay(
 
         crop_rgb = bay_rgb[py1:py2, x1:x2, :]
         fg_crop = full_diff[max(0, py1 - 2) : max(1, py2 - 2), x1:x2] > loc_th
+        if pw >= 0.72 * bay_w:
+            lum_crop = 0.299 * crop_rgb[:, :, 0] + 0.587 * crop_rgb[:, :, 1] + 0.114 * crop_rgb[:, :, 2]
+            if float(np.mean(np.abs(lum_crop[:, 2:] - lum_crop[:, :-2]) * 0.5)) < 2.5:
+                continue
         if _is_pegboard_or_noise(crop_rgb, fg_crop, ph, bay_h):
             continue
 
-        cls, score = _classify_bay_pack(crop_rgb, pw, ph, bay_h)
+        cls, score = _classify_bay_pack(crop_rgb, pw, ph, bay_h, label_mode=label_mode)
         packs.append({
             "label": cls,
             "box": _map_box(x1, py1, x2, py2),
@@ -742,8 +797,13 @@ def _detect_within_rectified_bay(
     return detections
 
 
-def run_experimental_detection(image_path: str | Path, work_width: int = 640) -> dict:
-    """Run independent shelf localization followed by bay-scoped product/gap detection."""
+def run_experimental_detection(
+    image_path: str | Path,
+    work_width: int = 640,
+    iou_nms_thresh: float = 0.45,
+    label_mode: str = "auto",
+) -> dict:
+    """Run independent shelf localization followed by bay-scoped detection and NMS."""
     loc = localize_shelves(image_path, work_width=work_width)
     work_ctx = loc.pop("_work_context", None)
 
@@ -763,9 +823,11 @@ def run_experimental_detection(image_path: str | Path, work_width: int = 640) ->
     for ra, rb, rectified in work_ctx["bay_strips"]:
         detections.extend(
             _detect_within_rectified_bay(
-                rectified, ra, rb, ww, scale_x, scale_y, upright_w, upright_h
+                rectified, ra, rb, ww, scale_x, scale_y, upright_w, upright_h, label_mode=label_mode
             )
         )
+
+    detections = apply_nms(detections, iou_thresh=iou_nms_thresh)
 
     return {
         "localization": loc,
@@ -774,9 +836,12 @@ def run_experimental_detection(image_path: str | Path, work_width: int = 640) ->
     }
 
 
-def detect_experimental(image_path: str | Path) -> list[dict]:
+def detect_experimental(
+    image_path: str | Path,
+    label_mode: str = "auto",
+) -> list[dict]:
     """Convenience wrapper matching detect() list[dict] return shape for experimental tests."""
-    return run_experimental_detection(image_path)["detections"]
+    return run_experimental_detection(image_path, label_mode=label_mode)["detections"]
 
 
 def draw_experimental_overlay(

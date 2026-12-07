@@ -1,8 +1,8 @@
 """Real-world CCTV perspective testing module for shelf detection and restock reporting.
 
-Runs the unmodified ``shelf.detector.detect()`` and ``shelf.restock.restock()`` pipelines
-against real supermarket shelf images or recorded CCTV video frames without altering or
-fabricating detector metrics.
+Supports both the unmodified baseline detector (``--detector baseline``, default)
+and the isolated experimental real-world shelf localizer (``--detector experimental``)
+without altering ``shelf/detector.py`` or fabricating ground-truth metrics.
 """
 from __future__ import annotations
 
@@ -19,12 +19,18 @@ from pathlib import Path
 from PIL import Image, UnidentifiedImageError
 
 from .detector import CLASSES, detect
+from .experimental_localizer import (
+    GENERIC_PRODUCT_LABEL,
+    draw_experimental_overlay,
+    run_experimental_detection,
+)
 from .restock import restock
 from .visualize import annotate_image
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 VIDEO_EXTENSIONS = {".mp4", ".avi"}
 PRODUCT_CLASSES = [c for c in CLASSES if c != "gap"]
+ALL_PRODUCT_CLASSES = [*PRODUCT_CLASSES, GENERIC_PRODUCT_LABEL]
 DEFAULT_REAL_WORLD_DIR = Path("real_world")
 
 
@@ -177,15 +183,19 @@ def _write_csv_summary(csv_path: Path, records: list[dict]) -> None:
     """Write per-image real-world detection summary CSV."""
     fieldnames = [
         "image_name",
+        "detector",
         "status",
         "width",
         "height",
         "processing_ms",
+        "localization_status",
+        "localization_confidence",
+        "shelf_bay_count",
         "total_detections",
         "product_count",
         "gap_count",
         "actionable_gap_count",
-        *PRODUCT_CLASSES,
+        *ALL_PRODUCT_CLASSES,
         "mean_score",
         "annotated_path",
         "error",
@@ -195,12 +205,17 @@ def _write_csv_summary(csv_path: Path, records: list[dict]) -> None:
         writer.writeheader()
         for rec in records:
             counts = rec.get("class_counts", {})
+            loc = rec.get("localization") or {}
             row = {
                 "image_name": rec["image_name"],
+                "detector": rec.get("detector", "baseline"),
                 "status": rec["status"],
                 "width": rec.get("width", ""),
                 "height": rec.get("height", ""),
                 "processing_ms": rec.get("processing_ms", ""),
+                "localization_status": loc.get("status", ""),
+                "localization_confidence": loc.get("localization_confidence", ""),
+                "shelf_bay_count": len(loc.get("shelf_bays", [])) if loc else "",
                 "total_detections": rec.get("total_detections", 0),
                 "product_count": rec.get("product_count", 0),
                 "gap_count": rec.get("gap_count", 0),
@@ -209,7 +224,7 @@ def _write_csv_summary(csv_path: Path, records: list[dict]) -> None:
                 "annotated_path": rec.get("annotated_path", ""),
                 "error": rec.get("error", ""),
             }
-            for cls in PRODUCT_CLASSES:
+            for cls in ALL_PRODUCT_CLASSES:
                 row[cls] = counts.get(cls, 0)
             writer.writerow(row)
 
@@ -268,8 +283,14 @@ def run_real_world_batch(
     planogram_path: Path | None = None,
     source_type: str = "images",
     source_label: str = "",
+    detector_name: str = "baseline",
+    label_mode: str | None = None,
 ) -> dict:
-    """Run existing detect() on real-world images, annotate outputs, and write reports."""
+    """Run baseline or experimental detector on real-world images, annotate, and write reports."""
+    if detector_name not in ("baseline", "experimental"):
+        raise ValueError(f"Unsupported detector '{detector_name}'. Choose 'baseline' or 'experimental'.")
+
+    eff_label_mode = label_mode or ("generic_product" if detector_name == "experimental" else "synthetic_classes")
     output_dir.mkdir(parents=True, exist_ok=True)
     for rdir in report_dirs:
         rdir.mkdir(parents=True, exist_ok=True)
@@ -292,9 +313,18 @@ def run_real_world_batch(
     for img_path in image_paths:
         name = img_path.name
         t0 = time.perf_counter()
+        loc_meta: dict | None = None
+        exp_res: dict | None = None
         try:
             width, height = _validate_image(img_path)
-            dets = detect(img_path)
+            if detector_name == "experimental":
+                exp_res = run_experimental_detection(img_path, label_mode=eff_label_mode)
+                dets = exp_res["detections"]
+                loc_meta = exp_res["localization"]
+                if loc_meta.get("upright_size"):
+                    width, height = loc_meta["upright_size"]
+            else:
+                dets = detect(img_path)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
         except (FileNotFoundError, UnidentifiedImageError, OSError, ValueError) as exc:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -303,6 +333,7 @@ def run_real_world_batch(
                 {
                     "image_name": name,
                     "image_path": str(img_path),
+                    "detector": detector_name,
                     "status": "failed",
                     "processing_ms": round(elapsed_ms, 2),
                     "error": f"{type(exc).__name__}: {exc}",
@@ -324,31 +355,36 @@ def run_real_world_batch(
         total_actionable_gaps += actionable_gaps
         total_products += n_products
         all_scores.extend(scores)
-        for cls in PRODUCT_CLASSES:
+        for cls in ALL_PRODUCT_CLASSES:
             product_counts_by_class[cls] += counts.get(cls, 0)
 
         out_img = output_dir / f"{img_path.stem}_annotated.png"
-        banner = f"Products: {n_products} | Gaps: {len(gaps)} | Total: {len(dets)}"
-        annotate_image(img_path, dets, out_img, banner_text=banner)
+        if detector_name == "experimental" and exp_res is not None:
+            draw_experimental_overlay(img_path, exp_res, out_img)
+        else:
+            banner = f"Products: {n_products} | Gaps: {len(gaps)} | Total: {len(dets)}"
+            annotate_image(img_path, dets, out_img, banner_text=banner)
 
-        records.append(
-            {
-                "image_name": name,
-                "image_path": str(img_path),
-                "annotated_path": str(out_img),
-                "status": "ok",
-                "width": width,
-                "height": height,
-                "processing_ms": round(elapsed_ms, 2),
-                "total_detections": len(dets),
-                "product_count": n_products,
-                "gap_count": len(gaps),
-                "actionable_gap_count": actionable_gaps,
-                "class_counts": {cls: counts.get(cls, 0) for cls in CLASSES},
-                "confidence_stats": _confidence_stats(scores),
-                "detections": dets,
-            }
-        )
+        rec: dict = {
+            "image_name": name,
+            "image_path": str(img_path),
+            "annotated_path": str(out_img),
+            "detector": detector_name,
+            "status": "ok",
+            "width": width,
+            "height": height,
+            "processing_ms": round(elapsed_ms, 2),
+            "total_detections": len(dets),
+            "product_count": n_products,
+            "gap_count": len(gaps),
+            "actionable_gap_count": actionable_gaps,
+            "class_counts": {cls: counts.get(cls, 0) for cls in [*CLASSES, GENERIC_PRODUCT_LABEL]},
+            "confidence_stats": _confidence_stats(scores),
+            "detections": dets,
+        }
+        if loc_meta is not None:
+            rec["localization"] = loc_meta
+        records.append(rec)
 
     restock_recommendations, report_text = _build_restock_report(
         records, detections_by_image, planogram
@@ -357,6 +393,8 @@ def run_real_world_batch(
     total_detections = total_products + total_gaps
     summary = {
         "evaluation_type": "real_world_experimental",
+        "detector": detector_name,
+        "label_mode": eff_label_mode,
         "ground_truth_available": False,
         "note": (
             "Real-world CCTV images lack ground-truth bounding boxes; "
@@ -371,7 +409,7 @@ def run_real_world_batch(
         "total_detections": total_detections,
         "total_products": total_products,
         "product_detections_by_class": {
-            cls: product_counts_by_class.get(cls, 0) for cls in PRODUCT_CLASSES
+            cls: product_counts_by_class.get(cls, 0) for cls in ALL_PRODUCT_CLASSES
         },
         "total_gaps": total_gaps,
         "total_actionable_gaps": total_actionable_gaps,
@@ -403,7 +441,7 @@ def _default_report_dirs(output_dir: Path) -> list[Path]:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        description="Run AZ4C shelf detector on real-world CCTV images or recorded videos."
+        description="Run AZ4C baseline or experimental shelf detector on real-world CCTV images or videos."
     )
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
@@ -428,6 +466,18 @@ def main(argv: list[str] | None = None) -> None:
         type=Path,
         default=None,
         help="Directory to save JSON, CSV, and restock reports (default: real_world/reports and output dir).",
+    )
+    parser.add_argument(
+        "--detector",
+        choices=["baseline", "experimental"],
+        default="baseline",
+        help="Detector to run: 'baseline' (default) or 'experimental' (scale-adaptive real-world localizer).",
+    )
+    parser.add_argument(
+        "--label-mode",
+        choices=["generic_product", "auto", "synthetic_classes"],
+        default=None,
+        help="Product label mode for --detector experimental (default: generic_product).",
     )
     parser.add_argument(
         "--planogram",
@@ -470,6 +520,8 @@ def main(argv: list[str] | None = None) -> None:
             planogram_path=args.planogram,
             source_type="video",
             source_label=str(args.video),
+            detector_name=args.detector,
+            label_mode=args.label_mode,
         )
     else:
         image_paths = collect_images(args.input)
@@ -486,10 +538,12 @@ def main(argv: list[str] | None = None) -> None:
             planogram_path=args.planogram,
             source_type="images",
             source_label=str(args.input),
+            detector_name=args.detector,
+            label_mode=args.label_mode,
         )
 
     print(
-        f"Processed {summary['total_images']} image(s): "
+        f"Processed {summary['total_images']} image(s) with detector={summary['detector']}: "
         f"{summary['successful_images']} succeeded, {summary['failed_images']} failed."
     )
     print(

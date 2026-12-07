@@ -35,15 +35,40 @@ from .visualize import (
 )
 
 DEFAULT_GALLERY_OUTPUT = DEFAULT_GT_OUTPUT
+VALID_REVIEW_STATUSES = ("unreviewed", "reviewed")
+
+
+def normalize_review_status(value: object) -> str:
+    """Default missing or unrecognized review_status values to 'unreviewed'."""
+    return "reviewed" if value == "reviewed" else "unreviewed"
+
+
+def display_to_image_coords(
+    client_dx: float,
+    client_dy: float,
+    rect_w: float,
+    rect_h: float,
+    img_w: int,
+    img_h: int,
+) -> tuple[float, float]:
+    """Map zoomed display-space offsets inside canvas rect to original EXIF-upright pixel coords."""
+    if rect_w <= 0 or rect_h <= 0:
+        raise ValueError("Display rectangle dimensions must be positive.")
+    x = max(0.0, min(float(img_w), client_dx * (float(img_w) / float(rect_w))))
+    y = max(0.0, min(float(img_h), client_dy * (float(img_h) / float(rect_h))))
+    return round(x, 1), round(y, 1)
 
 
 def load_annotation_store(gt_path: Path) -> dict:
-    """Load the ground-truth JSON file preserving schema keys."""
+    """Load the ground-truth JSON file preserving schema keys and defaulting review_status."""
     if not gt_path.is_file():
         raise FileNotFoundError(f"Annotation file not found: {gt_path}")
     data = json.loads(gt_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("images"), dict):
         raise ValueError(f"Invalid annotation schema in {gt_path}: expected top-level 'images' dict.")
+    for entry in data["images"].values():
+        if isinstance(entry, dict):
+            entry["review_status"] = normalize_review_status(entry.get("review_status"))
     return data
 
 
@@ -57,6 +82,7 @@ def get_images_metadata(gt_path: Path, external_dir: Path = Path("data/external_
             img_p = external_dir / key
         _, geom = load_upright_image(img_p)
         anns = entry.get("annotations", [])
+        review_status = normalize_review_status(entry.get("review_status"))
         items.append({
             "key": key,
             "filename": Path(key).name,
@@ -66,7 +92,8 @@ def get_images_metadata(gt_path: Path, external_dir: Path = Path("data/external_
             "upright_size": list(geom["upright_size"]),
             "exif_orientation": geom["exif_orientation"],
             "annotation_count": len(anns),
-            "status": "labelled" if len(anns) > 0 else "unlabelled",
+            "review_status": review_status,
+            "status": review_status,
             "annotations": anns,
         })
     return items
@@ -137,16 +164,18 @@ def save_confirmed_annotations(
 
     validated = validate_annotations_for_image(annotations, geom["upright_size"])
     entry["annotations"] = validated
+    entry["review_status"] = "reviewed"
 
     tmp_path = gt_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(store, indent=2), encoding="utf-8")
+    tmp_path.write_text(json.dumps(store, indent=2) + "\n", encoding="utf-8")
     tmp_path.replace(gt_path)
 
     return {
         "key": image_key,
         "upright_size": list(geom["upright_size"]),
         "annotation_count": len(validated),
-        "status": "labelled" if validated else "unlabelled",
+        "review_status": "reviewed",
+        "status": "reviewed",
         "annotations": validated,
     }
 
@@ -226,12 +255,13 @@ def _render_category_sheet(
             canvas.paste(fitted, (ix, iy))
 
         uw, uh = item["upright_size"]
+        is_rev = item["review_status"] == "reviewed"
         status_str = (
-            f"LABELLED ({item['annotation_count']} boxes)"
-            if item["annotation_count"] > 0
-            else "UNLABELLED (0 boxes)"
+            f"REVIEWED ({item['annotation_count']} boxes)"
+            if is_rev
+            else f"UNREVIEWED ({item['annotation_count']} boxes)"
         )
-        status_color = (52, 211, 153) if item["annotation_count"] > 0 else (251, 191, 36)
+        status_color = (52, 211, 153) if is_rev else (251, 191, 36)
         exif_note = f" [EXIF {item['exif_orientation']}]" if item["exif_orientation"] != 1 else ""
         draw.text((x0 + 10, y0 + cell_h - 46), f"{item['key']} ({uw}x{uh}{exif_note})", fill=(244, 244, 245), font=meta_font)
         draw.text((x0 + 10, y0 + cell_h - 26), status_str, fill=status_color, font=meta_font)
@@ -264,6 +294,12 @@ def generate_annotation_gallery(
             grouped[cat] = cat_items
             _render_category_sheet(cat, cat_items, thumb_paths, gallery_dir / f"sheet_{cat}.png")
 
+    reviewed_count = sum(1 for i in items if i["review_status"] == "reviewed")
+    unreviewed_count = len(items) - reviewed_count
+    reviewed_zero = sum(
+        1 for i in items if i["review_status"] == "reviewed" and i["annotation_count"] == 0
+    )
+
     html_parts = [
         "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>",
         "<title>AZ4C External Ground-Truth Annotation Gallery</title>",
@@ -280,8 +316,8 @@ def generate_annotation_gallery(
         "</style></head><body>",
         "<h1>External Ground-Truth Annotation Gallery (EXIF-Upright)</h1>",
         f"<div class='stats'><strong>Total images:</strong> {len(items)} | "
-        f"<strong>Labelled:</strong> {sum(1 for i in items if i['annotation_count'] > 0)} | "
-        f"<strong>Unlabelled:</strong> {sum(1 for i in items if i['annotation_count'] == 0)} | "
+        f"<strong>Reviewed:</strong> {reviewed_count} (0-box reviewed: {reviewed_zero}) | "
+        f"<strong>Unreviewed:</strong> {unreviewed_count} | "
         f"<strong>Annotation file:</strong> <code>{html.escape(str(gt_path))}</code></div>",
     ]
 
@@ -290,8 +326,13 @@ def generate_annotation_gallery(
         for item in cat_items:
             rel_thumb = thumb_paths[item["key"]].relative_to(output_dir).as_posix()
             uw, uh = item["upright_size"]
-            pill_cls = "labelled" if item["annotation_count"] > 0 else "unlabelled"
-            pill_txt = f"Labelled ({item['annotation_count']} boxes)" if item["annotation_count"] > 0 else "Unlabelled (0 boxes)"
+            is_rev = item["review_status"] == "reviewed"
+            pill_cls = "labelled" if is_rev else "unlabelled"
+            pill_txt = (
+                f"Reviewed ({item['annotation_count']} boxes)"
+                if is_rev
+                else f"Unreviewed ({item['annotation_count']} boxes)"
+            )
             exif_txt = f" | EXIF {item['exif_orientation']}" if item["exif_orientation"] != 1 else ""
             html_parts.append(
                 f"<div class='card'><a href='{html.escape(rel_thumb)}' target='_blank'>"
@@ -313,6 +354,9 @@ def generate_annotation_gallery(
         "gallery_dir": str(gallery_dir),
         "total_images": len(items),
         "categories": {cat: len(v) for cat, v in grouped.items()},
+        "reviewed_images": reviewed_count,
+        "unreviewed_images": unreviewed_count,
+        "reviewed_zero_box_images": reviewed_zero,
         "labelled_images": sum(1 for i in items if i["annotation_count"] > 0),
         "unlabelled_images": sum(1 for i in items if i["annotation_count"] == 0),
     }
@@ -343,8 +387,13 @@ _UI_HTML = r"""<!DOCTYPE html>
   #btn-save{background:#10b981;color:#052e16} #btn-undo{background:#475569;color:#f8fafc}
   #btn-del{background:#ef4444;color:#fff} #btn-clear{background:#7f1d1d;color:#fecaca}
   #workspace{flex:1;display:flex;min-height:0}
-  #canvas-wrap{flex:1;display:flex;align-items:center;justify-content:center;padding:12px;overflow:auto;position:relative;background:#020617}
-  canvas{cursor:crosshair;max-width:100%;max-height:100%;border:1px solid #334155}
+  #canvas-wrap{flex:1;overflow:auto;position:relative;background:#020617;padding:12px}
+  #canvas-stage{display:inline-block;position:relative}
+  canvas{cursor:crosshair;border:1px solid #334155;display:block}
+  canvas.panning{cursor:grab}
+  canvas.panning:active{cursor:grabbing}
+  .zoom-btn{border:1px solid #475569;background:#0f172a;color:#e2e8f0;padding:4px 8px;border-radius:6px;cursor:pointer;font-size:12px}
+  .zoom-btn.active{border-color:#38bdf8;color:#38bdf8;font-weight:700}
   #inspector{width:290px;background:#1e293b;border-left:1px solid #334155;display:flex;flex-direction:column;padding:10px;overflow-y:auto}
   #inspector h3{font-size:14px;margin:4px 0 8px;color:#38bdf8}
   .box-row{background:#0f172a;border:1px solid #334155;border-radius:6px;padding:6px 8px;margin-bottom:6px;font-size:12px;cursor:pointer}
@@ -361,14 +410,20 @@ _UI_HTML = r"""<!DOCTYPE html>
 <div id="main">
   <div id="toolbar">
     <div id="class-bar"></div>
-    <button class="act-btn" id="btn-undo" title="Undo last change">Undo</button>
-    <button class="act-btn" id="btn-del" title="Delete selected box">Delete Selected</button>
+    <button class="zoom-btn" id="btn-zoom-out" title="Zoom Out (-)">-</button>
+    <span id="zoom-readout" style="font-size:12px;min-width:48px;text-align:center">Fit</span>
+    <button class="zoom-btn" id="btn-zoom-in" title="Zoom In (+)">+</button>
+    <button class="zoom-btn" id="btn-zoom-fit" title="Fit to viewport">Fit</button>
+    <button class="zoom-btn" id="btn-zoom-100" title="Actual pixels (100%)">100%</button>
+    <button class="zoom-btn" id="btn-pan" title="Toggle Pan Mode (or hold Space / middle mouse)">Pan</button>
+    <button class="act-btn" id="btn-undo" title="Undo last change (Ctrl+Z)">Undo</button>
+    <button class="act-btn" id="btn-del" title="Delete selected box (Del)">Delete Selected</button>
     <button class="act-btn" id="btn-clear" title="Clear all boxes in draft">Clear Draft</button>
     <button class="act-btn" id="btn-save">Confirm &amp; Save Annotations</button>
     <span id="status-bar">Select an image</span>
   </div>
   <div id="workspace">
-    <div id="canvas-wrap"><canvas id="cv"></canvas></div>
+    <div id="canvas-wrap"><div id="canvas-stage"><canvas id="cv"></canvas></div></div>
     <div id="inspector">
       <h3 id="meta-title">No image</h3>
       <div id="meta-info" style="font-size:12px;color:#94a3b8;margin-bottom:10px"></div>
@@ -385,9 +440,31 @@ const COLORS = {
 const CLASSES = Object.keys(COLORS);
 let images = [], activeKey = null, activeImg = null, draft = [], undoStack = [], selectedIdx = -1;
 let activeClass = 'product', drawing = false, startPt = null, curPt = null, dirty = false;
+let zoom = 1.0, panMode = false, spaceHeld = false, panning = false, panStart = null;
 
 const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const wrap = document.getElementById('canvas-wrap');
 const statusBar = document.getElementById('status-bar');
+const zoomReadout = document.getElementById('zoom-readout');
+
+function applyZoom(newZoom){
+  if (!activeImg) return;
+  zoom = Math.max(0.1, Math.min(6.0, newZoom));
+  cv.style.width = Math.round(cv.width * zoom) + 'px';
+  cv.style.height = Math.round(cv.height * zoom) + 'px';
+  zoomReadout.textContent = Math.round(zoom * 100) + '%';
+}
+
+function fitToViewport(){
+  if (!activeImg) return;
+  const availW = Math.max(100, wrap.clientWidth - 28);
+  const availH = Math.max(100, wrap.clientHeight - 28);
+  applyZoom(Math.min(1.0, availW / cv.width, availH / cv.height));
+}
+
+function updateCursor(){
+  cv.classList.toggle('panning', panMode || spaceHeld);
+}
 
 function renderClassBar(){
   const bar = document.getElementById('class-bar');
@@ -423,8 +500,9 @@ function renderSidebar(){
     list.forEach(im => {
       const row = document.createElement('div');
       row.className = 'img-item' + (im.key === activeKey ? ' active' : '');
-      const bCls = im.annotation_count > 0 ? 'b-ok' : 'b-un';
-      const bTxt = im.annotation_count > 0 ? `${im.annotation_count}` : '0';
+      const isRev = im.review_status === 'reviewed';
+      const bCls = isRev ? 'b-ok' : 'b-un';
+      const bTxt = isRev ? `Reviewed (${im.annotation_count})` : `Unreviewed (${im.annotation_count})`;
       row.innerHTML = `<div><strong>${im.filename}</strong><span class="badge ${bCls}">${bTxt}</span></div>` +
         `<div style="color:#94a3b8">${im.upright_size[0]}x${im.upright_size[1]}${im.exif_orientation!==1?' EXIF:'+im.exif_orientation:''}</div>`;
       row.onclick = () => selectImage(im.key);
@@ -441,12 +519,13 @@ function selectImage(key){
   undoStack = []; selectedIdx = -1; dirty = false;
   document.getElementById('meta-title').textContent = meta.key;
   document.getElementById('meta-info').textContent =
-    `Category: ${meta.category} | Upright: ${meta.upright_size[0]}x${meta.upright_size[1]} | Saved: ${meta.annotation_count}`;
+    `Category: ${meta.category} | Upright: ${meta.upright_size[0]}x${meta.upright_size[1]} | Status: ${meta.review_status} (${meta.annotation_count})`;
   const img = new Image();
   img.onload = () => {
     activeImg = img;
     cv.width = img.naturalWidth;
     cv.height = img.naturalHeight;
+    fitToViewport();
     redraw();
     renderBoxList();
     renderSidebar();
@@ -541,15 +620,27 @@ function canvasCoords(e){
 
 cv.addEventListener('mousedown', e => {
   if (!activeImg) return;
+  if (panMode || spaceHeld || e.button === 1) {
+    e.preventDefault();
+    panning = true;
+    panStart = {x: e.clientX, y: e.clientY, sl: wrap.scrollLeft, st: wrap.scrollTop};
+    return;
+  }
   drawing = true; startPt = canvasCoords(e); curPt = startPt;
 });
-cv.addEventListener('mousemove', e => {
+window.addEventListener('mousemove', e => {
+  if (panning && panStart) {
+    wrap.scrollLeft = panStart.sl - (e.clientX - panStart.x);
+    wrap.scrollTop = panStart.st - (e.clientY - panStart.y);
+    return;
+  }
   if (!drawing) return;
   curPt = canvasCoords(e);
   redraw();
   updateStatus(`[${Math.round(Math.min(startPt.x,curPt.x))}, ${Math.round(Math.min(startPt.y,curPt.y))}, ${Math.round(Math.max(startPt.x,curPt.x))}, ${Math.round(Math.max(startPt.y,curPt.y))}]`);
 });
 window.addEventListener('mouseup', () => {
+  if (panning) { panning = false; panStart = null; return; }
   if (!drawing) return;
   drawing = false;
   const x1 = Math.round(Math.min(startPt.x, curPt.x)), y1 = Math.round(Math.min(startPt.y, curPt.y));
@@ -564,6 +655,24 @@ window.addEventListener('mouseup', () => {
   redraw();
   updateStatus();
 });
+
+wrap.addEventListener('wheel', e => {
+  if (!activeImg) return;
+  if (e.ctrlKey || e.shiftKey) {
+    e.preventDefault();
+    applyZoom(zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15));
+  }
+}, {passive: false});
+
+document.getElementById('btn-zoom-in').onclick = () => applyZoom(zoom * 1.25);
+document.getElementById('btn-zoom-out').onclick = () => applyZoom(zoom / 1.25);
+document.getElementById('btn-zoom-fit').onclick = () => fitToViewport();
+document.getElementById('btn-zoom-100').onclick = () => applyZoom(1.0);
+document.getElementById('btn-pan').onclick = () => {
+  panMode = !panMode;
+  document.getElementById('btn-pan').classList.toggle('active', panMode);
+  updateCursor();
+};
 
 document.getElementById('btn-undo').onclick = () => {
   if (!undoStack.length) return;
@@ -580,7 +689,7 @@ document.getElementById('btn-clear').onclick = () => {
 };
 document.getElementById('btn-save').onclick = async () => {
   if (!activeKey) return;
-  if (!confirm(`Confirm saving ${draft.length} manual annotation(s) for ${activeKey}?`)) return;
+  if (!confirm(`Confirm saving ${draft.length} manual annotation(s) and marking ${activeKey} as reviewed?`)) return;
   const res = await fetch('/api/save', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -592,17 +701,29 @@ document.getElementById('btn-save').onclick = async () => {
   const meta = images.find(x => x.key === activeKey);
   meta.annotations = data.annotations;
   meta.annotation_count = data.annotation_count;
+  meta.review_status = data.review_status;
   document.getElementById('meta-info').textContent =
-    `Category: ${meta.category} | Upright: ${meta.upright_size[0]}x${meta.upright_size[1]} | Saved: ${meta.annotation_count}`;
+    `Category: ${meta.category} | Upright: ${meta.upright_size[0]}x${meta.upright_size[1]} | Status: ${meta.review_status} (${meta.annotation_count})`;
   renderSidebar();
-  updateStatus('SAVED OK');
+  updateStatus('SAVED & REVIEWED');
 };
 
 window.addEventListener('keydown', e => {
   if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+    e.preventDefault();
+    document.getElementById('btn-undo').click();
+    return;
+  }
+  if (e.code === 'Space') { e.preventDefault(); spaceHeld = true; updateCursor(); return; }
+  if (e.key === '+' || e.key === '=') { applyZoom(zoom * 1.25); return; }
+  if (e.key === '-') { applyZoom(zoom / 1.25); return; }
   const n = parseInt(e.key, 10);
   if (n >= 1 && n <= CLASSES.length) { activeClass = CLASSES[n-1]; renderClassBar(); }
   if (e.key === 'Delete' || e.key === 'Backspace') document.getElementById('btn-del').click();
+});
+window.addEventListener('keyup', e => {
+  if (e.code === 'Space') { spaceHeld = false; updateCursor(); }
 });
 
 renderClassBar();
@@ -732,8 +853,8 @@ def main(argv: list[str] | None = None) -> None:
         )
         print(
             f"Annotation gallery generated: {res['gallery_html']} "
-            f"({res['total_images']} images: {res['labelled_images']} labelled, "
-            f"{res['unlabelled_images']} unlabelled)"
+            f"({res['total_images']} images: {res['reviewed_images']} reviewed "
+            f"[{res['reviewed_zero_box_images']} zero-box], {res['unreviewed_images']} unreviewed)"
         )
 
     if args.serve:

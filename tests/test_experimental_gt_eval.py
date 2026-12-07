@@ -3,11 +3,12 @@ import json
 from pathlib import Path
 
 from PIL import Image
+import pytest
 
 from shelf import experimental_gt_eval as gte
 
 
-def test_init_template_and_reject_unlabelled_eval(tmp_path: Path):
+def test_init_template_and_reject_unreviewed_eval(tmp_path: Path):
     ext_dir = tmp_path / "ext"
     for cat in ("empty", "partially_empty", "fully_stocked", "difficult"):
         (ext_dir / cat).mkdir(parents=True)
@@ -20,13 +21,16 @@ def test_init_template_and_reject_unlabelled_eval(tmp_path: Path):
     assert gt_file.is_file()
     data = json.loads(gt_file.read_text(encoding="utf-8"))
     assert len(data["images"]) == 4
+    assert all(entry["review_status"] == "unreviewed" for entry in data["images"].values())
 
-    # Must refuse to report Precision/Recall/F1/mAP when annotations are empty
-    gte.main(["--external-dir", str(ext_dir), "--gt", str(gt_file), "--output", str(out_dir)])
-    res = json.loads((out_dir / "gt_evaluation_results.json").read_text(encoding="utf-8"))
-    assert res["status"] == "unlabelled_no_ground_truth"
-    assert "precision" not in res
-    assert "map50_present_classes" not in res
+    # Must stop evaluation with a clear error when 0 images are reviewed
+    with pytest.raises(ValueError, match="No reviewed images"):
+        gte.evaluate_against_ground_truth(gt_file, external_dir=ext_dir)
+
+    with pytest.raises(SystemExit) as exc:
+        gte.main(["--external-dir", str(ext_dir), "--gt", str(gt_file), "--output", str(out_dir)])
+    assert exc.value.code == 1
+    assert not (out_dir / "gt_evaluation_results.json").exists()
 
 
 def test_ground_truth_metrics_precision_recall_f1_map(tmp_path: Path):
@@ -43,6 +47,7 @@ def test_ground_truth_metrics_precision_recall_f1_map(tmp_path: Path):
         "images": {
             "partially_empty/img1.jpg": {
                 "category": "partially_empty",
+                "review_status": "reviewed",
                 "annotations": [
                     {"label": "Biscuits", "box": [10, 50, 80, 120]},
                     {"label": "gap", "box": [100, 50, 160, 120]},
@@ -50,6 +55,7 @@ def test_ground_truth_metrics_precision_recall_f1_map(tmp_path: Path):
             },
             "empty/img2.jpg": {
                 "category": "empty",
+                "review_status": "reviewed",
                 "annotations": [
                     {"label": "gap", "box": [20, 40, 90, 110]},
                 ],
@@ -69,9 +75,16 @@ def test_ground_truth_metrics_precision_recall_f1_map(tmp_path: Path):
         return []  # FN on img2
 
     res = gte.evaluate_against_ground_truth(
-        gt_file, external_dir=ext_dir, detect_fn_override=stub_detect
+        gt_file,
+        external_dir=ext_dir,
+        label_mode="synthetic_classes",
+        detect_fn_override=stub_detect,
     )
     assert res["status"] == "evaluated"
+    assert res["total_images"] == 2
+    assert res["reviewed_images"] == 2
+    assert res["unreviewed_images"] == 0
+    assert res["reviewed_zero_box_images"] == 0
     assert res["overall"]["tp"] == 2
     assert res["overall"]["fp"] == 1
     assert res["overall"]["fn"] == 1
@@ -131,7 +144,7 @@ def test_visualize_gt_and_bounds_warnings(tmp_path: Path):
     assert "exceeds upright bounds" in summary["warnings"][0]
 
 
-def test_compare_baseline_vs_experimental_gt_and_unlabelled_guard(tmp_path: Path):
+def test_compare_baseline_vs_experimental_gt_and_unreviewed_guard(tmp_path: Path):
     from tests.test_experimental_localizer import _build_variable_shelf_image
 
     ext_dir = tmp_path / "ext"
@@ -146,21 +159,23 @@ def test_compare_baseline_vs_experimental_gt_and_unlabelled_guard(tmp_path: Path
     gt_file = tmp_path / "annotations.json"
     out_dir = tmp_path / "gt_cmp"
 
-    # 1. Empty GT must block metric fabrication in --compare mode
+    # 1. Legacy unreviewed GT (no review_status) must stop evaluation with SystemExit(1)
     gt_file.write_text(
         json.dumps({"images": {"partially_empty/s1.jpg": {"category": "partially_empty", "annotations": []}}}),
         encoding="utf-8",
     )
-    gte.main(["--external-dir", str(ext_dir), "--gt", str(gt_file), "--output", str(out_dir), "--compare"])
-    unlabelled = json.loads((out_dir / "gt_comparison.json").read_text(encoding="utf-8"))
-    assert unlabelled["status"] == "unlabelled_no_ground_truth"
+    with pytest.raises(SystemExit) as exc:
+        gte.main(["--external-dir", str(ext_dir), "--gt", str(gt_file), "--output", str(out_dir), "--compare"])
+    assert exc.value.code == 1
+    assert not (out_dir / "gt_comparison.json").exists()
 
-    # 2. Populated GT with generic 'product' and 'gap' boxes produces complete reports & triplets
+    # 2. Reviewed GT with generic 'product' and 'gap' boxes produces complete reports & triplets
     gt_file.write_text(
         json.dumps({
             "images": {
                 "partially_empty/s1.jpg": {
                     "category": "partially_empty",
+                    "review_status": "reviewed",
                     "annotations": [
                         {"label": "product", "box": [30, 80, 85, 160]},
                         {"label": "gap", "box": [220, 80, 280, 160]},
@@ -170,11 +185,111 @@ def test_compare_baseline_vs_experimental_gt_and_unlabelled_guard(tmp_path: Path
         }),
         encoding="utf-8",
     )
-    gte.main(["--external-dir", str(ext_dir), "--gt", str(gt_file), "--output", str(out_dir), "--compare"])
+    gte.main([
+        "--external-dir", str(ext_dir),
+        "--gt", str(gt_file),
+        "--output", str(out_dir),
+        "--label-mode", "generic_product",
+        "--compare",
+    ])
     cmp_json = json.loads((out_dir / "gt_comparison.json").read_text(encoding="utf-8"))
     assert cmp_json["status"] == "evaluated"
+    assert cmp_json["experimental_label_mode"] == "generic_product"
+    assert cmp_json["reviewed_images"] == 1
     assert "product_vs_gap" in cmp_json["baseline"]
     assert "product_vs_gap" in cmp_json["experimental"]
     assert (out_dir / "gt_comparison.csv").is_file()
     assert (out_dir / "gt_comparison_report.md").is_file()
     assert (out_dir / "visualizations" / "partially_empty" / "s1_gt_compare.png").is_file()
+
+
+def test_unreviewed_excluded_and_reviewed_zero_boxes_included(tmp_path: Path):
+    ext_dir = tmp_path / "ext"
+    (ext_dir / "empty").mkdir(parents=True)
+    (ext_dir / "difficult").mkdir(parents=True)
+    p_rev_zero = ext_dir / "empty" / "rev_zero.jpg"
+    p_unrev = ext_dir / "difficult" / "unrev.jpg"
+    Image.new("RGB", (640, 480), (90, 90, 90)).save(p_rev_zero)
+    Image.new("RGB", (640, 480), (90, 90, 90)).save(p_unrev)
+
+    gt_file = tmp_path / "annotations.json"
+    gt_file.write_text(
+        json.dumps({
+            "images": {
+                "empty/rev_zero.jpg": {
+                    "category": "empty",
+                    "review_status": "reviewed",
+                    "annotations": [],
+                },
+                "difficult/unrev.jpg": {
+                    "category": "difficult",
+                    "review_status": "unreviewed",
+                    "annotations": [{"label": "product", "box": [10, 10, 80, 80]}],
+                },
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    seen = []
+
+    def stub_detect(path: Path):
+        seen.append(Path(path).name)
+        return [{"label": "product", "box": [20, 20, 70, 70], "score": 0.9}]
+
+    res = gte.evaluate_against_ground_truth(
+        gt_file, external_dir=ext_dir, label_mode="generic_product", detect_fn_override=stub_detect
+    )
+    assert seen == ["rev_zero.jpg"]
+    assert res["total_images"] == 2
+    assert res["reviewed_images"] == 1
+    assert res["unreviewed_images"] == 1
+    assert res["reviewed_zero_box_images"] == 1
+    assert res["overall"]["tp"] == 0
+    assert res["overall"]["fp"] == 1
+    assert res["overall"]["fn"] == 0
+    assert res["map50_present_classes"] is None
+
+
+def test_generic_product_label_mode_consistency(tmp_path: Path):
+    from tests.test_experimental_localizer import _build_variable_shelf_image
+
+    ext_dir = tmp_path / "ext"
+    (ext_dir / "fully_stocked").mkdir(parents=True)
+    p1 = ext_dir / "fully_stocked" / "stocked.jpg"
+    _build_variable_shelf_image((640, 480), n_shelves=3, with_packs=True).save(p1)
+
+    gt_file = tmp_path / "annotations.json"
+    gt_file.write_text(
+        json.dumps({
+            "images": {
+                "fully_stocked/stocked.jpg": {
+                    "category": "fully_stocked",
+                    "review_status": "reviewed",
+                    "annotations": [
+                        {"label": "Biscuits", "box": [30, 80, 85, 160]},
+                    ],
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    res = gte.evaluate_against_ground_truth(
+        gt_file,
+        external_dir=ext_dir,
+        detector_name="experimental",
+        label_mode="generic_product",
+    )
+    assert res["label_mode"] == "generic_product"
+    # GT Biscuits is mapped to generic "product" in generic_product mode
+    assert "product" in res["per_class"]
+    assert "Biscuits" not in res["per_class"]
+    assert res["present_classes"] == ["product"]
+    p_stats = res["per_class"]["product"]
+    assert p_stats["tp"] + p_stats["fn"] == 1
+    # Experimental predictions must never emit synthetic class names in generic_product mode
+    assert not any(
+        cls in res["per_class"]
+        for cls in ("Biscuits", "Chips", "Juice", "Pasta", "Rice", "Oil")
+    )

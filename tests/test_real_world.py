@@ -137,3 +137,31 @@ def test_video_cli_with_extracted_frames(tmp_path: Path, monkeypatch: pytest.Mon
     assert summary["source_type"] == "video"
     assert summary["total_images"] == 2
     assert summary["successful_images"] == 2
+
+
+def test_real_world_experimental_detector_mode(tmp_path: Path):
+    """Explicit --detector experimental saves shelf regions, generic product labels, and non-overlapping boxes."""
+    in_dir = tmp_path / "images"
+    out_dir = tmp_path / "outputs_exp"
+    rep_dir = tmp_path / "reports_exp"
+    in_dir.mkdir()
+
+    img_p = in_dir / "real_sample.jpg"
+    _make_shelf_like_image(img_p, (1280, 960))
+
+    rwt.main([
+        "--input", str(img_p),
+        "--output", str(out_dir),
+        "--reports", str(rep_dir),
+        "--detector", "experimental",
+    ])
+
+    assert (out_dir / "real_sample_annotated.png").is_file()
+    summary = json.loads((rep_dir / "detection_results.json").read_text(encoding="utf-8"))
+    assert summary["detector"] == "experimental"
+    assert summary["label_mode"] == "generic_product"
+    assert summary["ground_truth_available"] is False
+    img_rec = summary["images"][0]
+    assert "localization" in img_rec
+    assert img_rec["localization"]["status"] in ("localized", "uncertain", "failed")
+    assert all(d["label"] in ("product", "gap") for d in img_rec["detections"])

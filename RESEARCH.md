@@ -34,6 +34,18 @@ I chose **Option A (Classical CV with NumPy and Pillow)** for `shelf/detector.py
 
 These synthetic photos have flat front-facing cameras, clean horizontal boards, a guaranteed `>= 14 px` unobstructed top strip per shelf, and a uniform back-wall colour distant from all packs. Real store photos introduce perspective tilt, uneven 2D lighting/glare, crumpled or rotated packs pushed back on deep shelves, overlapping price rails, and dark shelf shadows inside empty slots. To handle real photos, I would replace the analytical background subtraction with a high-resolution fine-tuned detector (e.g., `640x640` Faster R-CNN or RT-DETR with permissive licence, or commercial YOLO licence) combined with perspective rectification and planogram-guided slot priors.
 
+### Experimental Real-World Testing Observations (Unlabelled — Separate from Synthetic Validation)
+
+To test these real-world limitations empirically without modifying `shelf/detector.py` or `shelf/classical.py`, an isolated experimental localizer (`shelf/experimental_localizer.py`) and comparative runner (`shelf/real_world_test.py --detector experimental`) were evaluated:
+
+- **Synthetic baseline vs. real-world failure (`real_world/images/001.jpg`, `5616x3744`):**
+  - Running the unmodified synthetic baseline (`detect()`) produced **244** overlapping boxes (`218` misclassified into the 6 synthetic AZ4C classes + `26` false `gap` boxes clamped to `x2 <= 640 px`) confined strictly to `y2 <= 459 px` (`12.2%` of image height, `3,202.61 ms`), missing all lower shelves due to the hardcoded `[(12, 114), ..., (357, 459)]` fallback in `_find_shelves()`.
+  - Running `real_world_test --detector experimental` localized **8** horizontal bay regions spanning from the top shelf (`y1 = 115 px`) down to the bottom shelf (`y2 = 3705 px`, `localization_confidence = 0.8561`) in **`1,479.27 ms`**, outputting **86** NMS-filtered detections (`85` generic `"product"` boxes + `1` `"gap"` box on a dark chocolate tub, `0` unsupported AZ4C brand claims).
+- **100-image external benchmark (`data/external_test/`, Wikimedia Commons, unlabelled):**
+  - Baseline: `924.78 ms/img`, `96.78%` of boxes confined to `y2 <= 460 px` (`mean y2/H = 0.1228`).
+  - Experimental localizer: `478.99 ms/img`, **`79 localized, 21 uncertain, 0 failed`**, `10.31%` of boxes with `y2 <= 460 px` (`mean y2/H = 0.5476`).
+- *Note:* Because real-world photos lack manually annotated ground-truth bounding boxes, **real-world accuracy, precision, recall, and mAP@0.5 are not claimed**. Quantitative evaluation requires manual labeling via `shelf/annotate_gt.py` and `shelf/experimental_gt_eval.py`.
+
 ## 7. Sources
 
 - PyTorch / torchvision detection docs (`ssdlite320_mobilenet_v3_large`, BSD-3-Clause): https://pytorch.org/vision/stable/models/ssdlite.html
