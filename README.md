@@ -126,7 +126,7 @@ understand beats clever code you can't explain. Good luck.
    ```
 2. Generate your dataset (300 images: 250 train, 50 validation):
    ```bash
-   python data/generate.py --me 2004aditypatil@gmail.com
+   python data/generate.py --me YOUR_INVITATION_EMAIL
    ```
 3. Run the full test suite (starter tests + custom unit and integration tests):
    ```bash
