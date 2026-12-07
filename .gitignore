@@ -1,4 +1,9 @@
 data/shelves/
+data/external_test/
+data/external_test_gt/
+.venv/
 __pycache__/
 .pytest_cache/
 runs/
+output/
+real_world/

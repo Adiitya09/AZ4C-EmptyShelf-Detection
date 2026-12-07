@@ -136,6 +136,36 @@ understand beats clever code you can't explain. Good luck.
    ```bash
    python -m shelf.eval --split val
    ```
+5. Visualize annotated detections on synthetic images (saved to `output/`):
+   ```bash
+   python -m shelf.visualize --image data/shelves/images/shelf_0001.jpg
+   python -m shelf.visualize --all
+   ```
+6. Run experimental real-world CCTV perspective testing (kept separate from synthetic benchmarks; place `.jpg`/`.jpeg`/`.png` photos in `real_world/images/` or `.mp4`/`.avi` recordings in `real_world/videos/`):
+   ```bash
+   python -m shelf.real_world_test --input real_world/images --output real_world/outputs
+   python -m shelf.real_world_test --video real_world/videos/sample.mp4 --frame-interval 30
+   ```
+   - Outputs annotated images to `real_world/outputs/` and reports (`detection_results.json`, `real_world_summary.csv`, `restock_report.txt`) to `real_world/reports/` and `real_world/outputs/` (both `output/` and `real_world/` are ignored in `.gitignore`).
+   - Recorded video frame extraction is optional and uses `opencv-python` (`cv2`) or `ffmpeg` if installed.
+   - Real-world runs report image counts, failure counts, per-class counts, timings, and confidence distributions without fabricating `mAP` (since real CCTV photos have no ground-truth boxes). Note: the classical detector is tuned for fronto-parallel `640x480` synthetic bays and is **not** production-ready for tilted/multi-scale CCTV footage without perspective rectification and real-photo neural training.
+7. Run the external categorized image evaluation pipeline (isolated under `data/external_test/`):
+   - Place external shelf photos under `data/external_test/{empty,partially_empty,fully_stocked,difficult}/` (nested subfolders are supported recursively; original images are never modified and `data/external_test/` is excluded in `.gitignore`).
+   ```bash
+   python -m shelf.external_eval --input data/external_test --output output/external_test
+   # Optional (requires torch & torchvision installed):
+   python -m shelf.external_eval --detector ssdlite
+   ```
+   - Writes `predictions.csv`, `evaluation_summary.json` (with reproducibility metadata), `evaluation_report.md` (category-wise prediction statistics and visual examples), and annotated PNGs under `output/external_test/annotated/`. Accuracy/precision/recall/`mAP` are intentionally omitted when ground-truth annotations are absent.
+8. Run the isolated experimental real-world shelf localizer comparison and optional manual ground-truth annotation/evaluation (see [ANNOTATION_GUIDE.md](docs/ANNOTATION_GUIDE.md)):
+   ```bash
+   python -m shelf.compare_real_world --input data/external_test --output output/external_test_comparison
+   python -m shelf.experimental_gt_eval --init-template --per-category 5
+   python -m shelf.annotate_gt --gallery
+   python -m shelf.annotate_gt --serve
+   python -m shelf.experimental_gt_eval --gt data/external_test_gt/annotations.json --visualize-gt
+   python -m shelf.experimental_gt_eval --gt data/external_test_gt/annotations.json --compare
+   ```
 
 ### Architecture summary
 - **Part A (`shelf/detector.py` -> `shelf/classical.py`)**: Uses a NumPy + Pillow classical computer vision pipeline:
